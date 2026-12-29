@@ -4,16 +4,20 @@
 
 use std::mem::MaybeUninit;
 use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rune_core::android_ffi::ANativeWindow;
 
 use crate::frame::clock::FrameClock;
 use crate::frame::encoded::FrameReports;
+use crate::frame::present_worker::{PresentWorker, sync_present_forced};
 use crate::frame::stage::{FrameStage, HostObservability, StageGuard};
 use crate::platform::embed::EmbedFrame;
 use crate::platform::embed_frame;
 use crate::platform::target_hooks::AndroidDrawTarget;
 use crate::render::cpu_boot::{CpuPainter, Scene, Target, attach_text};
+use crate::runtime::Waker;
 use crate::time::Instant;
 
 use super::super::ChoreographerTarget;
@@ -29,6 +33,7 @@ use super::{
 
 #[link(name = "android")]
 unsafe extern "C" {
+    fn ANativeWindow_acquire(window: *mut ANativeWindow);
     fn ANativeWindow_setBuffersGeometry(
         window: *mut ANativeWindow,
         width: i32,
@@ -74,18 +79,12 @@ unsafe fn present_bgra_to_window(
     width: u32,
     height: u32,
     opaque: bool,
-    geometry: &mut Option<(u32, u32)>,
 ) -> Result<(), String> {
     if window.is_null() {
         return Err("null ANativeWindow pointer".to_owned());
     }
     if width == 0 || height == 0 {
         return Err("zero-sized Android CPU surface".to_owned());
-    }
-    if *geometry != Some((width, height)) {
-        // SAFETY: caller guarantees `window` is a valid live `ANativeWindow*`.
-        unsafe { set_geometry(window, width, height)? };
-        *geometry = Some((width, height));
     }
     let mut buf = ANativeWindowBuffer::zeroed();
     // SAFETY: `window` is a valid live `ANativeWindow*`, `buf` is valid writable storage for
@@ -141,8 +140,38 @@ unsafe fn present_bgra_to_window(
     Ok(())
 }
 
+/// An independent NDK reference for one post. The owner waits before reconfiguring
+/// or detaching the surface, and only the job accesses the locked native pixels.
+struct PostWindow(*mut ANativeWindow);
+
+// SAFETY: ANativeWindow is reference counted across threads. The job owns a reference
+// and is the sole producer until PresentWorker::wait returns.
+unsafe impl Send for PostWindow {}
+
+impl PostWindow {
+    fn post(&self, pixels: &[u8], size: (u32, u32), opaque: bool) -> Result<(), String> {
+        // SAFETY: the first synchronous post configured this exact geometry.
+        unsafe { present_bgra_to_window(self.0, pixels, size.0, size.1, opaque) }
+    }
+}
+
+impl Drop for PostWindow {
+    fn drop(&mut self) {
+        // SAFETY: each job acquires one native reference before dispatch.
+        unsafe { rune_core::android_ffi::ANativeWindow_release(self.0) };
+    }
+}
+
+#[derive(Default)]
+struct Snapshot {
+    pixels: Vec<u8>,
+    failed: AtomicBool,
+}
+
 /// Shared CPU-rasterized Android surface backed by `CpuPainter` and `ANativeWindow_lock`.
 pub(crate) struct CpuSurface {
+    worker: Option<PresentWorker>,
+    snapshot: Arc<Snapshot>,
     painter: CpuPainter,
     buffer: Vec<u8>,
     size_px: (u32, u32),
@@ -157,6 +186,8 @@ pub(crate) struct CpuSurface {
 impl CpuSurface {
     pub(crate) fn new() -> Self {
         Self {
+            worker: if sync_present_forced() { None } else { PresentWorker::spawn() },
+            snapshot: Arc::default(),
             painter: CpuPainter::new(crate::window::cpu_first::painter_threads()),
             buffer: Vec::new(),
             size_px: (0, 0),
@@ -181,6 +212,7 @@ impl CpuSurface {
         viewport: (f32, f32),
         scale: f32,
     ) -> Result<((f32, f32), f32), String> {
+        self.detach_surface();
         if window.is_null() {
             return Err("null ANativeWindow pointer".to_owned());
         }
@@ -202,6 +234,9 @@ impl CpuSurface {
 
     pub(crate) fn resize(&mut self, viewport: (f32, f32), scale: f32) -> Option<((f32, f32), f32)> {
         let (px, logical, applied_scale, suspended) = sanitize_cpu_surface_size(viewport, scale);
+        if suspended || px != self.size_px {
+            self.reset_posts();
+        }
         if suspended {
             self.suspended = true;
             return None;
@@ -219,11 +254,19 @@ impl CpuSurface {
         !self.window.is_null()
     }
 
+    fn reset_posts(&mut self) {
+        if let Some(worker) = &mut self.worker {
+            worker.wait();
+        }
+        self.snapshot = Arc::default();
+        self.surface_presented = false;
+    }
+
     pub(crate) fn detach_surface(&mut self) {
+        self.reset_posts();
         self.window = ptr::null_mut();
         self.geometry = None;
         self.suspended = true;
-        self.surface_presented = false;
         self.painter.forget();
     }
 
@@ -236,6 +279,7 @@ impl CpuSurface {
 
     pub(crate) fn trim_memory(&mut self, release_all: bool) {
         if release_all {
+            self.reset_posts();
             self.buffer.clear();
             self.buffer.shrink_to_fit();
             self.painter.forget();
@@ -254,6 +298,7 @@ impl CpuSurface {
         frame_reports: &mut FrameReports,
         observability: &HostObservability,
         touch_latency: &mut Option<Box<crate::frame::stage::TouchLatencyTracker>>,
+        wake: &Waker,
     ) -> Result<EmbedFrame, String> {
         if self.suspended || self.window.is_null() || self.size_px.0 == 0 || self.size_px.1 == 0 {
             return Ok(EmbedFrame::default());
@@ -272,6 +317,7 @@ impl CpuSurface {
             capture_sink,
             frame_reports,
             touch_latency,
+            wake,
         );
         frame_scope.end();
         let outcome = match result {
@@ -331,6 +377,7 @@ impl CpuSurface {
         capture_sink: crate::frame::capture::ReplySink,
         frame_reports: &mut FrameReports,
         touch_latency: &mut Option<Box<crate::frame::stage::TouchLatencyTracker>>,
+        wake: &Waker,
     ) -> Result<PaintDone, String> {
         {
             let rt = page.core_mut();
@@ -454,23 +501,10 @@ impl CpuSurface {
             }
         }
         let encoded = frame_reports.stamp();
-        if !self.surface_presented || !painted.rects.is_empty() {
-            // SAFETY: `self.window` is a valid live `ANativeWindow*` guaranteed by
-            // `attach_native_window` until `detach_surface`.
-            unsafe {
-                present_bgra_to_window(
-                    self.window,
-                    &self.buffer,
-                    w,
-                    h,
-                    !transparent,
-                    &mut self.geometry,
-                )?;
-            }
-            self.surface_presented = true;
-        }
+        // A handoff is not a completed present. Only stamp synchronous posts.
+        let posted_inline = self.present(&painted.rects, !transparent, wake)?;
         let submitted = crate::time::now();
-        let present_returned = frame_reports.stamp();
+        let present_returned = if posted_inline { frame_reports.stamp() } else { None };
         let rt = page.core_mut();
         clock.presented_core(rt, submitted);
         rt.interaction_presented(submitted, target.expected_present);
@@ -482,5 +516,62 @@ impl CpuSurface {
             update_ms,
             animating,
         })
+    }
+
+    fn present(&mut self, rects: &[[u32; 4]], opaque: bool, wake: &Waker) -> Result<bool, String> {
+        // Wait after painting so this frame can overlap the previous native post.
+        if let Some(worker) = &mut self.worker {
+            worker.wait();
+        }
+        if self.snapshot.failed.load(Ordering::Acquire) {
+            // Retry the latest complete image inline, even if this frame had no damage.
+            self.worker = None;
+            self.reset_posts();
+        }
+        let (w, h) = self.size_px;
+        if self.surface_presented && rects.is_empty() {
+            return Ok(false);
+        }
+        if self.surface_presented && let Some(worker) = &mut self.worker {
+            let frame = Arc::get_mut(&mut self.snapshot).ok_or("CPU snapshot still in flight")?;
+            if super::update_snapshot(&mut frame.pixels, &self.buffer, w, rects).is_ok() {
+                let snapshot = self.snapshot.clone();
+                let wake = wake.clone();
+                // SAFETY: the Host owns the attached window throughout this call.
+                unsafe { ANativeWindow_acquire(self.window) };
+                let window = PostWindow(self.window);
+                worker.run(move || {
+                    if let Err(error) = window.post(&snapshot.pixels, (w, h), opaque) {
+                        rune_core::eprintln_lossy!("rune: Android CPU post failed: {error}");
+                        snapshot.failed.store(true, Ordering::Release);
+                        wake();
+                    }
+                });
+                return Ok(false);
+            }
+            self.worker = None;
+            self.reset_posts();
+        }
+
+        // First frame, resize, forced sync or unavailable worker. Commit readiness
+        // only after Android has accepted the buffer.
+        // SAFETY: the attached window is live and no worker owns the producer.
+        unsafe {
+            if self.geometry != Some((w, h)) {
+                set_geometry(self.window, w, h)?;
+            }
+            present_bgra_to_window(self.window, &self.buffer, w, h, opaque)?;
+            self.geometry = Some((w, h));
+        }
+        self.surface_presented = true;
+        Ok(true)
+    }
+}
+
+impl Drop for CpuSurface {
+    fn drop(&mut self) {
+        if let Some(worker) = &mut self.worker {
+            worker.wait();
+        }
     }
 }

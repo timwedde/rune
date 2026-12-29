@@ -335,6 +335,30 @@ pub(crate) fn sanitize_cpu_surface_size(
     ((px_w, px_h), logical, scale, suspended)
 }
 
+/// Keep the presenter's snapshot in sync without touching the painter’s retained buffer.
+#[cfg(any(test, all(target_os = "android", feature = "cpu-boot")))]
+fn update_snapshot(
+    dst: &mut Vec<u8>,
+    src: &[u8],
+    width: u32,
+    rects: &[[u32; 4]],
+) -> Result<(), std::collections::TryReserveError> {
+    if dst.len() != src.len() {
+        dst.clear();
+        dst.try_reserve_exact(src.len())?;
+        dst.extend_from_slice(src);
+    } else {
+        for &[left, top, right, bottom] in rects {
+            for y in top..bottom {
+                let row = y as usize * width as usize;
+                let span = (row + left as usize) * 4..(row + right as usize) * 4;
+                dst[span.clone()].copy_from_slice(&src[span]);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(all(target_os = "android", feature = "cpu-boot"))]
 mod native;
 

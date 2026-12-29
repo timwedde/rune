@@ -722,7 +722,7 @@ impl TypedPage {
         let mut outcome = Ok(EmbedFrame::default());
         self.state.with_draw_target(&mut |page| {
             if let Some(sink) = capture_sink.take() {
-                outcome = surface.draw_page(clock, page, transparent, target, refresh_hz, sink, frame_reports, observability, touch_latency);
+                outcome = surface.draw_page(clock, page, transparent, target, refresh_hz, sink, frame_reports, observability, touch_latency, wake);
             }
         });
         if let Some(core) = self.state.core_mut() {

@@ -27,7 +27,7 @@ pub(super) use move_tiles::move_tiles;
 mod tests;
 /// Dirty tiles per extra thread: a handful of tiles paints faster on the calling thread than it
 /// takes to wake another.
-const TILES_PER_THREAD: usize = 24;
+const TILES_PER_THREAD: usize = if cfg!(target_os = "android") { 12 } else { 24 };
 /// Binned instance draws across dirty tiles per extra thread so dense localized updates (for
 /// example, a pointer move over a high-instance canvas) wake workers even with few dirty tiles.
 const INSTANCES_PER_THREAD: usize = 512;

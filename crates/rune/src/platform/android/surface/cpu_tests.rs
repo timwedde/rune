@@ -215,3 +215,18 @@ fn sanitize_cpu_surface_size_handles_zero_non_finite_and_clamping() {
         ((100, 50), (100.0, 50.0), 1.0, false)
     );
 }
+
+#[test]
+fn snapshot_seeds_after_trim_and_updates_only_damaged_spans() {
+    let mut snapshot = Vec::new();
+    let mut image = vec![1; 4 * 3 * 4];
+    super::update_snapshot(&mut snapshot, &image, 4, &[]).unwrap();
+    assert_eq!(snapshot, image);
+    image.fill(2);
+    super::update_snapshot(&mut snapshot, &image, 4, &[[1, 0, 3, 2], [3, 2, 4, 3]]).unwrap();
+    let expected = [1, 2, 2, 1, 1, 2, 2, 1, 1, 1, 1, 2].map(|v| [v; 4]);
+    assert_eq!(snapshot, expected.as_flattened());
+    snapshot.clear();
+    super::update_snapshot(&mut snapshot, &image, 4, &[[0, 0, 1, 1]]).unwrap();
+    assert_eq!(snapshot, image);
+}

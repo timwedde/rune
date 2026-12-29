@@ -1,0 +1,1 @@
+- Android CPU rendering posts retained frames on a worker and distributes smaller updates across more cores. Initial frames and surface changes present synchronously.
